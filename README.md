@@ -25,6 +25,10 @@ A pixel-art office visualization for AI assistants. Works with **OpenCode**, **C
 - **Tabbed Interface**: Defaults to the OpenCode, Claude, or Hermes view with the largest badge count. Manual selections stay active until reload; ties use that tab order.
 - **Mobile Ready**: Connect via local network + QR code
 - **Session Tracking**: Monitor multiple sessions across different repos
+- **Idle Cleanup**: Agents disappear from the room after 24 continuous hours
+  idle. Their sessions and quests are retained, and agents return when activity
+  resumes. Agents waiting for approval or running tools are not removed;
+  short-lived helper agents may disappear sooner.
 - **Session Names**: Each session gets a random English name, shared by its
   character label, agent profile, and session list. Names stay stable across
   updates and browser refreshes until the session ends or the server restarts.
@@ -138,11 +142,13 @@ or you can select its tab manually.
 Quests synchronize from successful `todo` results and the latest todo result in
 Hermes's conversation history (the built-in todo tool can bypass tool-completion
 hooks). Partial merge arguments are never treated as a complete task list.
-Hermes status is driven by its hooks, not the generic idle timeout. A completed
-or interrupted turn and session finalization become idle, keeping the agent
-at its desk with its quests. Subagent exit removes that subagent; process exit
-sends final deletion events for the process's remaining sessions. Prompt streaming and historical sessions are
-not imported.
+Hermes status is driven by its hooks; a working or thinking agent also becomes
+idle after five minutes without events, unless a tool or approval is pending.
+A completed or interrupted turn and session finalization become idle, keeping
+the agent at its desk for up to 24 hours while retaining its quests. Subagent exit
+removes that subagent; process exit sends final deletion events for the
+process's remaining sessions. Prompt streaming and historical sessions are not
+imported.
 Events use a bounded, best-effort background queue so an unavailable dashboard
 does not block Hermes. Delivery failures are logged, not replayed.
 

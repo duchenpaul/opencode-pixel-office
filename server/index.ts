@@ -7,6 +7,7 @@ import express from "express";
 import { WebSocketServer } from "ws";
 import { getToolActivity } from "./activity.js";
 import type { ActivityKind } from "./activity.js";
+import { createIdleExpiryScheduler, isIdleAgentExpired } from "./idle-agents.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -527,6 +528,7 @@ const applySessionLifecycle = (event: EventPayload) => {
         officeState.agents.set(agentId, {
           ...existing,
           status: "idle",
+          idleSince: existing.status === "idle" ? existing.idleSince ?? Date.now() : Date.now(),
           updatedAt: Date.now(),
         });
       }
@@ -834,7 +836,12 @@ const pruneAgents = () => {
         (agent.status === "working" || agent.status === "thinking") &&
         now - agent.updatedAt > HERMES_IDLE_TTL_MS
       ) {
-        officeState.agents.set(key, { ...agent, status: "idle", updatedAt: now });
+        officeState.agents.set(key, {
+          ...agent,
+          status: "idle",
+          idleSince: agent.updatedAt + HERMES_IDLE_TTL_MS,
+          updatedAt: now,
+        });
       }
       continue;
     }
@@ -847,6 +854,7 @@ const pruneAgents = () => {
         officeState.agents.set(key, {
           ...agent,
           status: "idle",
+          idleSince: lastActivity + IDLE_TTL_MS,
           updatedAt: now,
         });
       }
@@ -861,6 +869,7 @@ const pruneAgents = () => {
       officeState.agents.set(key, {
         ...agent,
         status: "idle",
+        idleSince: now,
         updatedAt: now,
       });
     }
@@ -979,6 +988,7 @@ const upsertAgentFromEvent = (event: EventPayload) => {
     const isActivityEvent =
       (eventSource === "hermes" && (
         eventType === "session.created" ||
+        eventType === "session.updated" ||
         eventType === "tool.execute.after" ||
         eventType === "permission.asked" ||
         eventType === "permission.replied"
@@ -1005,8 +1015,12 @@ const upsertAgentFromEvent = (event: EventPayload) => {
       nextStatus = "waiting";
     } else if (eventType !== "permission.replied" && status !== "error") {
       if (activeTools.has(agentId)) nextStatus = "working";
-      else if (event.source !== "hermes" && existing?.status === "idle" && !isActivityEvent) nextStatus = "idle";
+      else if (event.source !== "hermes" && existing?.status === "idle" && !isActivityEvent &&
+        !(eventType === "session.status" && props.status)) nextStatus = "idle";
     }
+    const idleSince = nextStatus === "idle"
+      ? existing?.status === "idle" ? existing.idleSince ?? now : now
+      : undefined;
 
     if (existing) {
       officeState.agents.set(agentId, {
@@ -1019,6 +1033,7 @@ const upsertAgentFromEvent = (event: EventPayload) => {
         sessionTitle: nextSessionTitle,
         isBackground: nextIsBackground,
         status: nextStatus,
+        idleSince,
         ...activityState,
         parentSessionId,
         role: safeString(props.info?.role, existing.role || ""),
@@ -1049,6 +1064,7 @@ const upsertAgentFromEvent = (event: EventPayload) => {
         sessionTitle: nextSessionTitle,
         isBackground: nextIsBackground,
         status: nextStatus,
+        idleSince,
         ...activityState,
         parentSessionId,
         role: safeString(props.info?.role, ""),
@@ -1088,11 +1104,35 @@ const updateBossMessage = (event: EventPayload) => {
   };
 };
 
+const scheduleIdleExpiry = createIdleExpiryScheduler(() => {
+  broadcast({ type: "state", state: getStateSnapshot() });
+});
+
 const getStateSnapshot = () => {
   pruneInteractions();
   pruneAgents();
+  const agents = Array.from(officeState.agents.values());
+  const now = Date.now();
+  const maintenanceDeadlines: number[] = [];
+  for (const [id, agent] of officeState.agents) {
+    if (pendingApprovals.has(id) || activeTools.has(id)) continue;
+    if (agent.source === "hermes") {
+      if (agent.status === "working" || agent.status === "thinking") {
+        maintenanceDeadlines.push(agent.updatedAt + HERMES_IDLE_TTL_MS + 1);
+      }
+      continue;
+    }
+    if (agent.isBackground) {
+      if (agent.status === "idle") maintenanceDeadlines.push(agent.updatedAt + 3001);
+      else if (agent.status !== "error" && agent.lastActivityAt) maintenanceDeadlines.push(agent.lastActivityAt + 4001);
+    } else {
+      const lastActivity = agent.lastActivityAt || agent.lastMessageAt || 0;
+      if (agent.status !== "idle" && lastActivity) maintenanceDeadlines.push(lastActivity + IDLE_TTL_MS + 1);
+    }
+  }
+  scheduleIdleExpiry(agents, now, maintenanceDeadlines);
   return {
-    agents: Array.from(officeState.agents.values()),
+    agents: agents.filter((agent) => !isIdleAgentExpired(agent, now)),
     sessions: Array.from(officeState.sessions.values()).sort(
       (a, b) => b.updatedAt - a.updatedAt
     ),

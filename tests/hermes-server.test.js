@@ -13,14 +13,17 @@ const SESSION_NAMES = [
   "Ben", "Emma", "Lucy", "Lily", "Alice", "Grace", "Ruby",
 ];
 
-const startServer = async (t, config = {}) => {
+const startServer = async (t, config = {}, { clock = false } = {}) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pixel-office-server-"));
   const configDir = path.join(home, ".opencode/pixel-office");
   fs.mkdirSync(configDir, { recursive: true });
   fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify(config));
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+  const clockPath = path.join(home, "clock");
+  if (clock) fs.writeFileSync(clockPath, String(Date.now()));
+  const preload = clock ? ["--import", "./tests/fixtures/idle-clock.js"] : [];
+  const child = spawn(process.execPath, [...preload, "--import", "tsx", "server/index.ts"], {
     cwd: new URL("..", import.meta.url),
-    env: { ...process.env, HOME: home, PORT: "0" },
+    env: { ...process.env, HOME: home, PORT: "0", ...(clock ? { IDLE_TEST_CLOCK_FILE: clockPath } : {}) },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
@@ -66,8 +69,131 @@ const startServer = async (t, config = {}) => {
       ...extra,
     },
   });
-  return { send, snapshot, base, post };
+  return {
+    send, snapshot, base, post,
+    setClock: (time) => {
+      fs.writeFileSync(`${clockPath}.next`, String(time));
+      fs.renameSync(`${clockPath}.next`, clockPath);
+    },
+  };
 };
+
+test("idle agents disappear after one day and return on activity without losing sessions", async (t) => {
+  const { send, snapshot, base, setClock } = await startServer(t, {}, { clock: true });
+  const start = Date.now();
+  setClock(start);
+  for (const source of ["opencode", "claude", "hermes"]) {
+    await send("session.created", `idle-${source}`, {}, source);
+    await send("session.idle", `idle-${source}`, {}, source);
+    await send("tool.execute.before", `active-${source}`, { tool: { id: "tool", name: "Bash" } }, source);
+    await send("permission.asked", `waiting-${source}`, { id: "approval", permission: { tool: "Bash" } }, source);
+  }
+  setClock(start + 24 * 60 * 60 * 1000 - 1);
+  for (const source of ["opencode", "claude", "hermes"]) {
+    const state = await send("session.idle", `idle-${source}`, {}, source);
+    assert.ok(state.agents.some((agent) => agent.sessionId.endsWith(`idle-${source}`)));
+  }
+  const socket = new WebSocket(base.replace("http:", "ws:") + "/ws");
+  t.after(() => socket.close());
+  await once(socket, "message");
+  const nextState = once(socket, "message");
+  setClock(start + 24 * 60 * 60 * 1000);
+  const [raw] = await Promise.race([
+    nextState,
+    delay(2000).then(() => assert.fail("idle expiry was not broadcast")),
+  ]);
+  let state = JSON.parse(raw.toString()).state;
+  assert.equal(state.agents.length, 6);
+  assert.equal(state.agents.filter((agent) => agent.status === "working").length, 3);
+  assert.equal(state.agents.filter((agent) => agent.status === "waiting").length, 3);
+  assert.equal(state.sessions.filter((session) => session.id.includes("idle-")).length, 3);
+  for (const source of ["opencode", "claude", "hermes"]) {
+    state = source === "hermes"
+      ? await send("todo.updated", `idle-${source}`, { todos: [] }, source)
+      : await send("session.updated", `idle-${source}`, {}, source);
+    assert.ok(!state.agents.some((agent) => agent.sessionId.endsWith(`idle-${source}`)));
+    if (source === "opencode") {
+      state = await send("session.status", `idle-${source}`, { status: { type: "busy" } }, source);
+    } else if (source === "hermes") {
+      state = await send("session.updated", `idle-${source}`, {}, source);
+    } else {
+      state = await send("tool.execute.before", `idle-${source}`, { tool: { id: "resume", name: "Read" } }, source);
+    }
+    assert.ok(state.agents.some((agent) => agent.sessionId.endsWith(`idle-${source}`) &&
+      agent.status === (source === "hermes" ? "thinking" : "working")));
+    await send("session.idle", `idle-${source}`, {}, source);
+  }
+  assert.equal((await snapshot()).agents.length, 9);
+  setClock(start + 2 * 24 * 60 * 60 * 1000 - 1);
+  assert.equal((await snapshot()).agents.length, 9);
+  setClock(start + 2 * 24 * 60 * 60 * 1000);
+  assert.equal((await snapshot()).agents.length, 6);
+});
+
+test("Hermes five-minute inactivity timeout starts its 24-hour cleanup clock", async (t) => {
+  const { send, snapshot, setClock } = await startServer(t, {}, { clock: true });
+  const start = Date.now();
+  setClock(start);
+  await send("session.created", "hermes-timeout");
+  let state = await send("session.updated", "hermes-timeout");
+  assert.equal(state.agents[0].status, "thinking");
+  setClock(start + 5 * 60 * 1000);
+  assert.equal((await snapshot()).agents[0].status, "thinking");
+  setClock(start + 5 * 60 * 1000 + 1);
+  state = await snapshot();
+  assert.equal(state.agents[0].status, "idle");
+  assert.equal(state.agents[0].idleSince, start + 5 * 60 * 1000);
+  setClock(start + 5 * 60 * 1000 + 24 * 60 * 60 * 1000 - 1);
+  assert.equal((await snapshot()).agents.length, 1);
+  setClock(start + 5 * 60 * 1000 + 24 * 60 * 60 * 1000);
+  state = await snapshot();
+  assert.equal(state.agents.length, 0);
+  assert.equal(state.sessions.length, 1);
+  state = await send("session.updated", "hermes-timeout");
+  assert.equal(state.agents[0].status, "thinking");
+});
+
+test("Hermes derives turn, approval, and error status from event types", async (t) => {
+  const { send } = await startServer(t);
+  const sid = "hermes-status";
+  let state = await send("session.created", sid);
+  assert.equal(state.agents[0].status, "idle");
+  state = await send("session.updated", sid);
+  assert.equal(state.agents[0].status, "thinking");
+  state = await send("permission.asked", sid, { id: "approval", permission: { tool: "Bash" } });
+  assert.equal(state.agents[0].status, "waiting");
+  state = await send("permission.replied", sid, { requestID: "approval", choice: "allow" });
+  assert.equal(state.agents[0].status, "working");
+  state = await send("tool.execute.after", sid, { status: "error", tool: { name: "Bash" } });
+  assert.equal(state.agents[0].status, "error");
+  state = await send("session.idle", sid);
+  assert.equal(state.agents[0].status, "idle");
+});
+
+test("inactivity timeouts and day-old expiry are broadcast without further events", async (t) => {
+  const { send, base, setClock } = await startServer(t, {}, { clock: true });
+  const start = Date.now();
+  setClock(start);
+  await send("tool.execute.before", "timeout", { tool: { id: "tool", name: "Read" } }, "opencode");
+  await send("tool.execute.after", "timeout", { tool: { id: "tool", name: "Read" } }, "opencode");
+  const socket = new WebSocket(base.replace("http:", "ws:") + "/ws");
+  t.after(() => socket.close());
+  await once(socket, "message");
+  let nextState = once(socket, "message");
+  setClock(start + 6001);
+  let [raw] = await Promise.race([
+    nextState,
+    delay(2000).then(() => assert.fail("inactivity was not broadcast")),
+  ]);
+  assert.equal(JSON.parse(raw.toString()).state.agents[0].status, "idle");
+  nextState = once(socket, "message");
+  setClock(start + 6000 + 24 * 60 * 60 * 1000);
+  [raw] = await Promise.race([
+    nextState,
+    delay(2000).then(() => assert.fail("idle expiry was not broadcast")),
+  ]);
+  assert.equal(JSON.parse(raw.toString()).state.agents.length, 0);
+});
 
 test("tool animations track activity, concurrent calls, and completion for every provider", async (t) => {
   const { send } = await startServer(t);
